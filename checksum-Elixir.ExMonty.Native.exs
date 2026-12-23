@@ -1,8 +1,8 @@
 %{
-  "libex_monty-v0.6.0-nif-2.15-aarch64-apple-darwin.so.tar.gz" => "sha256:bb9a892a6d383e198613076d11d33afb7d71b525da4bbb5afa8c0922846c800d",
-  "libex_monty-v0.6.0-nif-2.15-aarch64-unknown-linux-gnu.so.tar.gz" => "sha256:4113cbfdcaabeac0fe8b1e819df3739256a5549aa48b0ba82bfae6153266886c",
-  "libex_monty-v0.6.0-nif-2.15-aarch64-unknown-linux-musl.so.tar.gz" => "sha256:e6a4649bcae26e97f4a45b96371e9a1e4d890f42a4efd6e7d81b66ea71f35d0e",
-  "libex_monty-v0.6.0-nif-2.15-x86_64-apple-darwin.so.tar.gz" => "sha256:bc465b062f8edafa87fd88eeea46a828174c4d6924c3a6c8bde6c2cdfe8744b9",
-  "libex_monty-v0.6.0-nif-2.15-x86_64-unknown-linux-gnu.so.tar.gz" => "sha256:26afe112658ba86468f824ac4f5c76bfa5fed17159a9fb12c8ad424bbd3fe2dc",
-  "libex_monty-v0.6.0-nif-2.15-x86_64-unknown-linux-musl.so.tar.gz" => "sha256:fd5f85bf0b5e569d75ec606a796739aae237551de14e4f42b1e68fa0e8a2cae6",
+  "libex_monty-v0.6.1-nif-2.15-aarch64-apple-darwin.so.tar.gz" => "sha256:b1d82ab5e19cbea03cd1ff1006a608075c4afcf5d572d471b3bdc4dbd71f693a",
+  "libex_monty-v0.6.1-nif-2.15-aarch64-unknown-linux-gnu.so.tar.gz" => "sha256:733305418f1fc7760a2c0ed6333b201254798cda125c4337af95e18d99654e2f",
+  "libex_monty-v0.6.1-nif-2.15-aarch64-unknown-linux-musl.so.tar.gz" => "sha256:0a4e0f556a83a7b35b953f15465af58b485e24af52f1a496e64981b421aa372e",
+  "libex_monty-v0.6.1-nif-2.15-x86_64-apple-darwin.so.tar.gz" => "sha256:94f9dff77e5eaa77f111f03c5161bef9b3a42f4ae722d2916f8b12bd6c141015",
+  "libex_monty-v0.6.1-nif-2.15-x86_64-unknown-linux-gnu.so.tar.gz" => "sha256:7ae9aa08e10e85ed8d5b3f9f3f7974259ad39a575e1a9da760b42c08fdc1dc26",
+  "libex_monty-v0.6.1-nif-2.15-x86_64-unknown-linux-musl.so.tar.gz" => "sha256:5b5fd3e8f491112c719aa25716f12c696ad09a29446a2a2946ebbda2bfd29fdd",
 }
