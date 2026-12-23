@@ -11,15 +11,17 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rustler = { version = "0.37", features = ["big_integer"] }
-# Pinned to the commit v0.0.21 points at. For local development against a
+# Pinned to the commit v1.7.0 points at. For local development against a
 # monty checkout, swap the git deps for the path deps below.
-monty = { git = "https://github.com/pydantic/monty.git", rev = "70fe3f5781381eb33579e45046f8cb3845953373" }
-monty-types = { git = "https://github.com/pydantic/monty.git", rev = "70fe3f5781381eb33579e45046f8cb3845953373" }
-monty-fs = { git = "https://github.com/pydantic/monty.git", rev = "70fe3f5781381eb33579e45046f8cb3845953373" }
+monty = { git = "https://github.com/pydantic/monty.git", rev = "46a2daa8a6273216bd3969d23576bfcfa998b460" }
+monty-types = { git = "https://github.com/pydantic/monty.git", rev = "46a2daa8a6273216bd3969d23576bfcfa998b460" }
+monty-fs = { git = "https://github.com/pydantic/monty.git", rev = "46a2daa8a6273216bd3969d23576bfcfa998b460" }
 # monty = { path = "../../../monty/crates/monty" }
 # monty-types = { path = "../../../monty/crates/monty-types" }
 # monty-fs = { path = "../../../monty/crates/monty-fs" }
 num-bigint = "0.4"
-postcard = { version = "1.1", features = ["alloc"] }
+# CBOR, as monty dumps its own state: self-describing, so it round-trips the
+# untagged and flattened serde shapes monty's types use.
+minicbor-serde = { version = "0.7", default-features = false, features = ["alloc"] }
 
 serde = { version = "1.0", features = ["derive"] }

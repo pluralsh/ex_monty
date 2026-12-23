@@ -5,12 +5,13 @@ use crate::resources::{
     FutureSnapshotResource, FutureSnapshotState, RunnerResource, SnapshotResource, SnapshotState,
 };
 
-// Version 2: monty v0.0.21 restructured the serialized form of MontyRun and
-// the resumable snapshot types, so v1 payloads are wire-incompatible. Bumping
-// the header makes old dumps fail with a clean "unsupported format" error
-// instead of a garbled postcard decode.
-const SNAPSHOT_HEADER: &[u8] = b"EXMS\x02";
-const FUTURE_SNAPSHOT_HEADER: &[u8] = b"EXMF\x02";
+// Version 3: monty v1.7.0 restructured the serialized form of MontyRun and
+// the resumable snapshot types (graph-based values, file imports), so v2
+// payloads are wire-incompatible. Bumping the header makes old dumps fail with
+// a clean "unsupported format" error instead of a garbled decode. Payloads are
+// CBOR (v2 was postcard, which can't decode monty's untagged enums).
+const SNAPSHOT_HEADER: &[u8] = b"EXMS\x03";
+const FUTURE_SNAPSHOT_HEADER: &[u8] = b"EXMF\x03";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RunnerDump {
@@ -21,12 +22,11 @@ struct RunnerDump {
 #[rustler::nif(schedule = "DirtyCpu")]
 fn dump_runner(env: Env, runner: ResourceArc<RunnerResource>) -> NifResult<Binary> {
     let dump = RunnerDump {
-        runner: runner.runner().clone(),
+        runner: runner.clone_runner(),
         input_names: runner.input_names().to_vec(),
     };
 
-    let bytes = postcard::to_allocvec(&dump)
-        .map_err(|e| rustler::Error::RaiseTerm(Box::new(format!("serialization error: {e}"))))?;
+    let bytes = encode(&dump)?;
     let mut binary = OwnedBinary::new(bytes.len())
         .ok_or_else(|| rustler::Error::RaiseTerm(Box::new("failed to allocate binary")))?;
     binary.as_mut_slice().copy_from_slice(&bytes);
@@ -35,8 +35,7 @@ fn dump_runner(env: Env, runner: ResourceArc<RunnerResource>) -> NifResult<Binar
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn load_runner(binary: Binary) -> NifResult<ResourceArc<RunnerResource>> {
-    let dump: RunnerDump = postcard::from_bytes(binary.as_slice())
-        .map_err(|e| rustler::Error::RaiseTerm(Box::new(format!("deserialization error: {e}"))))?;
+    let dump: RunnerDump = decode_exact(binary.as_slice(), "runner")?;
     Ok(ResourceArc::new(RunnerResource::new(
         dump.runner,
         dump.input_names,
@@ -49,8 +48,7 @@ fn dump_snapshot(env: Env, snapshot: ResourceArc<SnapshotResource>) -> NifResult
         .take()
         .ok_or_else(|| rustler::Error::RaiseTerm(Box::new("snapshot already consumed")))?;
 
-    let bytes = postcard::to_allocvec(&snap)
-        .map_err(|e| rustler::Error::RaiseTerm(Box::new(format!("serialization error: {e}"))))?;
+    let bytes = encode(&snap)?;
 
     encode_versioned(env, SNAPSHOT_HEADER, &bytes)
 }
@@ -87,8 +85,7 @@ fn dump_future_snapshot(
         .take()
         .ok_or_else(|| rustler::Error::RaiseTerm(Box::new("future snapshot already consumed")))?;
 
-    let bytes = postcard::to_allocvec(&snap)
-        .map_err(|e| rustler::Error::RaiseTerm(Box::new(format!("serialization error: {e}"))))?;
+    let bytes = encode(&snap)?;
 
     encode_versioned(env, FUTURE_SNAPSHOT_HEADER, &bytes)
 }
@@ -103,13 +100,18 @@ fn load_future_snapshot(binary: Binary) -> NifResult<ResourceArc<FutureSnapshotR
     )))
 }
 
-/// Deserialize a postcard payload and reject any trailing bytes. `from_bytes`
-/// silently ignores unused input, so a valid dump with appended garbage would
-/// otherwise load as if it were intact.
+fn encode<T: serde::Serialize>(value: &T) -> NifResult<Vec<u8>> {
+    minicbor_serde::to_vec(value)
+        .map_err(|e| rustler::Error::RaiseTerm(Box::new(format!("serialization error: {e}"))))
+}
+
+/// Deserialize a CBOR payload and reject any trailing bytes, so a valid dump
+/// with appended garbage doesn't load as if it were intact.
 fn decode_exact<T: serde::de::DeserializeOwned>(bytes: &[u8], kind: &str) -> NifResult<T> {
-    let (value, rest) = postcard::take_from_bytes::<T>(bytes)
+    let mut deserializer = minicbor_serde::Deserializer::new(bytes);
+    let value = T::deserialize(&mut deserializer)
         .map_err(|e| rustler::Error::RaiseTerm(Box::new(format!("deserialization error: {e}"))))?;
-    if !rest.is_empty() {
+    if deserializer.decoder().position() != bytes.len() {
         return Err(rustler::Error::RaiseTerm(Box::new(format!(
             "unsupported or corrupt {kind} serialization format"
         ))));

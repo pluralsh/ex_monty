@@ -19,7 +19,7 @@ defmodule ExMonty.Native do
     force_build: System.get_env("EXMONTY_BUILD") in ["1", "true"]
 
   # Core
-  def compile(_code, _script_name, _input_names),
+  def compile(_code, _script_name, _input_names, _cwd),
     do: :erlang.nif_error(:nif_not_loaded)
 
   def run(_runner, _inputs, _limits), do: :erlang.nif_error(:nif_not_loaded)
@@ -57,4 +57,8 @@ defmodule ExMonty.Native do
 
   def resume_futures_with_mounts(_futures, _results, _lease),
     do: :erlang.nif_error(:nif_not_loaded)
+
+  # Imports
+  def import_candidates(_module, _search_path), do: :erlang.nif_error(:nif_not_loaded)
+  def mount_read_module(_lease, _path), do: :erlang.nif_error(:nif_not_loaded)
 end

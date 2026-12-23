@@ -158,20 +158,37 @@ defmodule ExMonty.MountTest do
     end
 
     test "add/5 succeeds again after release", %{tmp: tmp} do
-      m = Mount.new!() |> Mount.add!("/data", tmp, :read_only)
+      {data, other} = {Path.join(tmp, "data"), Path.join(tmp, "other")}
+      File.mkdir_p!(data)
+      File.mkdir_p!(other)
+      m = Mount.new!() |> Mount.add!("/data", data, :read_only)
       {:ok, lease} = Mount.checkout(m)
       Mount.release(lease)
-      assert {:ok, _} = Mount.add(m, "/x", tmp, :read_only)
+      assert {:ok, _} = Mount.add(m, "/x", other, :read_only)
       assert Mount.count(m) == 2
+    end
+  end
+
+  describe "overlapping host directories" do
+    test "are refused, since the weaker mount's mode would win", %{tmp: tmp} do
+      inner = Path.join(tmp, "inner")
+      File.mkdir_p!(inner)
+      m = Mount.new!() |> Mount.add!("/data", tmp, :read_only)
+      assert Mount.add(m, "/again", tmp, :overlay) == {:error, :overlapping_host_path}
+      assert Mount.add(m, "/inner", inner, :read_write) == {:error, :overlapping_host_path}
     end
   end
 
   describe "permissive count/list under lease" do
     test "count/1 works while leased", %{tmp: tmp} do
+      {a, b} = {Path.join(tmp, "a"), Path.join(tmp, "b")}
+      File.mkdir_p!(a)
+      File.mkdir_p!(b)
+
       m =
         Mount.new!()
-        |> Mount.add!("/a", tmp, :read_only)
-        |> Mount.add!("/b", tmp, :overlay)
+        |> Mount.add!("/a", a, :read_only)
+        |> Mount.add!("/b", b, :overlay)
 
       assert Mount.count(m) == 2
 
