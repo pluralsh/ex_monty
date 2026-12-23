@@ -293,4 +293,20 @@ defmodule ExMonty.PseudoFSTest do
       assert fs.env["B"] == "2"
     end
   end
+
+  describe "positional binary writes" do
+    test "binary writes land at the handle's position" do
+      fs = PseudoFS.new() |> PseudoFS.put_file("/f.bin", "old contents")
+
+      code = """
+      f = open("/f.bin", "wb")
+      f.write(b"abc")
+      f.write(b"def")
+      f.close()
+      open("/f.bin", "rb").read()
+      """
+
+      assert {:ok, {:bytes, "abcdef"}, ""} = ExMonty.Sandbox.run(code, os: fs)
+    end
+  end
 end

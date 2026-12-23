@@ -69,6 +69,7 @@ defmodule ExMonty.Mount do
           | :host_path_not_found
           | :host_path_not_directory
           | :host_path_canonicalize_failed
+          | :overlapping_host_path
           | :mount_in_use
           | {:already_mounted, virtual :: String.t()}
 

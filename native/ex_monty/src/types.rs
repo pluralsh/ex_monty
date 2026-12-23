@@ -1,6 +1,7 @@
+use monty_types::unstable::{self, ClassEq, MontyNode, NodeId};
 use monty_types::{
-    DictPairs, FileMode, MontyDate, MontyDateTime, MontyFileHandle, MontyObject, MontyTimeDelta,
-    MontyTimeZone, OsFunctionCall, ResourceLimits,
+    FileMode, MontyComplex, MontyDate, MontyDateTime, MontyFileHandle, MontyObject, MontyTime,
+    MontyTimeDelta, MontyTimeZone, MontyUuid, ObjectRef, OsFunctionCall, ResourceLimits,
 };
 use num_bigint::BigInt;
 use rustler::types::atom::Atom;
@@ -8,22 +9,20 @@ use rustler::types::map::MapIterator;
 use rustler::types::tuple::get_tuple;
 use rustler::{Encoder, Env, NifResult, Term};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Maximum nesting depth when converting `MontyObject` <-> Erlang term.
 ///
 /// `encode_monty_object`/`decode_monty_object` recurse for every nested
-/// container, and the resulting nested `MontyObject` tree is also *dropped*
-/// recursively. A deeply-nested value — which untrusted Monty code can build
+/// container. A deeply-nested value — which untrusted Monty code can build
 /// iteratively (`x = []; for _ in range(n): x = [x]`) well past Monty's own
 /// recursion limit — would overflow the (small) dirty-scheduler native stack
-/// during traversal or drop, and a stack overflow inside a NIF aborts the
-/// **entire BEAM** (it is NOT catchable by Rustler's panic boundary). So we
-/// reject anything deeper than this with a clean error before such a tree is
-/// ever built. 64 is far beyond any legitimate data nesting yet leaves a large
-/// safety margin below the empirically observed overflow point (~150+ frames),
-/// including headroom for the unguarded recursive `Drop` and for smaller
-/// scheduler stacks on other platforms.
+/// during traversal, and a stack overflow inside a NIF aborts the **entire
+/// BEAM** (it is NOT catchable by Rustler's panic boundary). So we reject
+/// anything deeper than this with a clean error. 64 is far beyond any
+/// legitimate data nesting yet leaves a large safety margin below the
+/// empirically observed overflow point (~150+ frames).
 const MAX_NESTING_DEPTH: usize = 64;
 
 /// Maximum magnitude length (bytes) accepted for a `{:__bigint__, sign, bytes}`
@@ -35,243 +34,313 @@ fn nesting_error() -> rustler::Error {
     rustler::Error::Term(Box::new("value nesting exceeds ExMonty MAX_NESTING_DEPTH"))
 }
 
+fn atom<'a>(env: Env<'a>, name: &str) -> Term<'a> {
+    Atom::from_str(env, name).unwrap().encode(env)
+}
+
+fn nil<'a>(env: Env<'a>) -> Term<'a> {
+    rustler::types::atom::nil().encode(env)
+}
+
+fn tagged<'a>(env: Env<'a>, tag: &str, rest: &[Term<'a>]) -> Term<'a> {
+    let mut items = Vec::with_capacity(rest.len() + 1);
+    items.push(atom(env, tag));
+    items.extend_from_slice(rest);
+    rustler::types::tuple::make_tuple(env, &items)
+}
+
+fn optional<'a, T: Encoder>(env: Env<'a>, value: &Option<T>) -> Term<'a> {
+    match value {
+        Some(v) => v.encode(env),
+        None => nil(env),
+    }
+}
+
 // ── Encoding: MontyObject → Erlang Term ──────────────────────────────────────
 
 pub fn encode_monty_object<'a>(env: Env<'a>, obj: &MontyObject) -> NifResult<Term<'a>> {
-    encode_monty_object_depth(env, obj, 0)
+    encode_object_ref(env, obj.as_ref())
 }
 
-fn encode_monty_object_depth<'a>(
+/// Encodes a borrowed value, e.g. one positional argument of a call.
+pub fn encode_object_ref<'a>(env: Env<'a>, value: ObjectRef<'_>) -> NifResult<Term<'a>> {
+    Encoder_::new(env).encode(value, 0)
+}
+
+/// Walks a value's arena. Values are graphs: one node may be reachable along
+/// many paths (`a = [1]; [a, a]`), so each node is encoded once and its term
+/// reused, keeping the work linear in the arena rather than exponential in
+/// the sharing. Erlang terms are immutable, so reuse is invisible to callers.
+struct Encoder_<'a> {
     env: Env<'a>,
-    obj: &MontyObject,
-    depth: usize,
-) -> NifResult<Term<'a>> {
-    if depth > MAX_NESTING_DEPTH {
-        return Err(nesting_error());
+    /// Keyed by the node's address: unique per node of the arena being walked,
+    /// which outlives the encoder.
+    done: HashMap<usize, Term<'a>>,
+}
+
+impl<'a> Encoder_<'a> {
+    fn new(env: Env<'a>) -> Self {
+        Self {
+            env,
+            done: HashMap::new(),
+        }
     }
-    let term = match obj {
-        MontyObject::None => rustler::types::atom::nil().encode(env),
-        MontyObject::NotImplemented => Atom::from_str(env, "not_implemented").unwrap().encode(env),
-        MontyObject::Bool(b) => b.encode(env),
-        MontyObject::Int(i) => i.encode(env),
-        MontyObject::BigInt(bi) => bi.encode(env),
-        MontyObject::Float(f) => {
-            if f.is_infinite() {
-                if f.is_sign_positive() {
-                    Atom::from_str(env, "infinity").unwrap().encode(env)
-                } else {
-                    Atom::from_str(env, "neg_infinity").unwrap().encode(env)
-                }
-            } else if f.is_nan() {
-                Atom::from_str(env, "nan").unwrap().encode(env)
-            } else {
-                f.encode(env)
-            }
-        }
-        MontyObject::String(s) => s.encode(env),
-        MontyObject::Bytes(b) => {
-            let tag = Atom::from_str(env, "bytes").unwrap();
-            let mut owned = rustler::OwnedBinary::new(b.len()).ok_or_else(|| {
-                rustler::Error::Term(Box::new("failed to allocate binary for bytes value"))
-            })?;
-            owned.as_mut_slice().copy_from_slice(b);
-            let binary = owned.release(env);
-            rustler::types::tuple::make_tuple(env, &[tag.encode(env), binary.encode(env)])
-        }
-        MontyObject::Ellipsis => Atom::from_str(env, "ellipsis").unwrap().encode(env),
-        MontyObject::List(items) => {
-            let terms: Vec<Term> = items
-                .iter()
-                .map(|i| encode_monty_object_depth(env, i, depth + 1))
-                .collect::<NifResult<Vec<_>>>()?;
-            terms.encode(env)
-        }
-        MontyObject::Tuple(items) => {
-            let terms: Vec<Term> = items
-                .iter()
-                .map(|i| encode_monty_object_depth(env, i, depth + 1))
-                .collect::<NifResult<Vec<_>>>()?;
-            rustler::types::tuple::make_tuple(env, &terms)
-        }
-        MontyObject::Dict(pairs) => {
-            let mut map = rustler::types::map::map_new(env);
-            for (k, v) in pairs {
-                let key = encode_monty_object_depth(env, k, depth + 1)?;
-                let val = encode_monty_object_depth(env, v, depth + 1)?;
-                map = map.map_put(key, val).unwrap();
-            }
-            map
-        }
-        MontyObject::Set(items) | MontyObject::FrozenSet(items) => {
-            let members: Vec<Term> = items
-                .iter()
-                .map(|i| encode_monty_object_depth(env, i, depth + 1))
-                .collect::<NifResult<Vec<_>>>()?;
-            encode_mapset(env, &members)
-        }
-        MontyObject::Path(p) => {
-            let tag = Atom::from_str(env, "path").unwrap();
-            rustler::types::tuple::make_tuple(env, &[tag.encode(env), p.encode(env)])
-        }
-        MontyObject::FileHandle(handle) => {
-            let tag = Atom::from_str(env, "file_handle").unwrap();
-            let map = rustler::types::map::map_new(env)
-                .map_put(
-                    Atom::from_str(env, "path").unwrap().encode(env),
-                    handle.path.encode(env),
-                )
-                .unwrap()
-                .map_put(
-                    Atom::from_str(env, "mode").unwrap().encode(env),
-                    handle.mode.as_str().encode(env),
-                )
-                .unwrap()
-                .map_put(
-                    Atom::from_str(env, "position").unwrap().encode(env),
-                    handle.position.encode(env),
-                )
-                .unwrap();
-            rustler::types::tuple::make_tuple(env, &[tag.encode(env), map])
-        }
-        MontyObject::NamedTuple {
-            type_name,
-            field_names,
-            values,
-        } => {
-            let tag = Atom::from_str(env, "named_tuple").unwrap();
 
-            let fields: Vec<Term> = field_names
-                .iter()
-                .zip(values.iter())
-                .map(|(fname, val)| {
-                    let key = fname.encode(env);
-                    let value = encode_monty_object_depth(env, val, depth + 1)?;
-                    Ok(rustler::types::tuple::make_tuple(env, &[key, value]))
-                })
-                .collect::<NifResult<Vec<_>>>()?;
+    fn encode(&mut self, value: ObjectRef<'_>, depth: usize) -> NifResult<Term<'a>> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err(nesting_error());
+        }
+        let id = std::ptr::from_ref(unstable::node(value)) as usize;
+        if let Some(term) = self.done.get(&id) {
+            return Ok(*term);
+        }
+        let term = self.encode_node(value, depth)?;
+        self.done.insert(id, term);
+        Ok(term)
+    }
 
-            rustler::types::tuple::make_tuple(
+    fn children(
+        &mut self,
+        value: ObjectRef<'_>,
+        ids: &[NodeId],
+        depth: usize,
+    ) -> NifResult<Vec<Term<'a>>> {
+        ids.iter()
+            .map(|id| self.encode(unstable::child(value, *id), depth + 1))
+            .collect()
+    }
+
+    fn map(
+        &mut self,
+        value: ObjectRef<'_>,
+        pairs: &[(NodeId, NodeId)],
+        depth: usize,
+    ) -> NifResult<Term<'a>> {
+        let mut map = rustler::types::map::map_new(self.env);
+        for (k, v) in pairs {
+            let key = self.encode(unstable::child(value, *k), depth + 1)?;
+            let val = self.encode(unstable::child(value, *v), depth + 1)?;
+            map = map.map_put(key, val).unwrap();
+        }
+        Ok(map)
+    }
+
+    fn encode_node(&mut self, value: ObjectRef<'_>, depth: usize) -> NifResult<Term<'a>> {
+        let env = self.env;
+        let term = match unstable::node(value) {
+            MontyNode::None => nil(env),
+            MontyNode::NotImplemented => atom(env, "not_implemented"),
+            MontyNode::Ellipsis => atom(env, "ellipsis"),
+            MontyNode::Bool(b) => b.encode(env),
+            MontyNode::Int(i) => i.encode(env),
+            MontyNode::BigInt(bi) => bi.encode(env),
+            MontyNode::Float(f) => encode_float(env, *f),
+            MontyNode::Complex(MontyComplex { real, imag }) => tagged(
                 env,
-                &[tag.encode(env), type_name.encode(env), fields.encode(env)],
-            )
-        }
-        MontyObject::Dataclass {
-            name,
-            type_id,
-            field_names,
-            attrs,
-            frozen,
-        } => {
-            let struct_atom = Atom::from_str(env, "Elixir.ExMonty.Dataclass").unwrap();
-            let mut fields_map = rustler::types::map::map_new(env);
-            let attr_map: std::collections::HashMap<String, &MontyObject> = attrs
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    if let MontyObject::String(s) = k {
-                        Some((s.clone(), v))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for fname in field_names {
-                if let Some(val) = attr_map.get(fname) {
-                    let key = fname.encode(env);
-                    let value = encode_monty_object_depth(env, val, depth + 1)?;
-                    fields_map = fields_map.map_put(key, value).unwrap();
-                }
+                "complex",
+                &[encode_float(env, *real), encode_float(env, *imag)],
+            ),
+            MontyNode::String(s) => s.encode(env),
+            MontyNode::Bytes(b) => tagged(env, "bytes", &[encode_binary(env, b)?]),
+            MontyNode::Decimal(d) => tagged(env, "decimal", &[d.encode(env)]),
+            MontyNode::List(ids) => self.children(value, ids, depth)?.encode(env),
+            MontyNode::Tuple(ids) => {
+                let terms = self.children(value, ids, depth)?;
+                rustler::types::tuple::make_tuple(env, &terms)
             }
-            let field_names_term: Vec<Term> = field_names.iter().map(|s| s.encode(env)).collect();
-            rustler::types::map::map_new(env)
-                .map_put(
-                    Atom::from_str(env, "__struct__").unwrap().encode(env),
-                    struct_atom.encode(env),
+            MontyNode::Set(ids) | MontyNode::FrozenSet(ids) => {
+                let members = self.children(value, ids, depth)?;
+                encode_mapset(env, &members)
+            }
+            MontyNode::Dict(pairs) => self.map(value, pairs, depth)?,
+            MontyNode::Path(p) => tagged(env, "path", &[p.encode(env)]),
+            MontyNode::FileHandle(handle) => {
+                let map = rustler::types::map::map_new(env)
+                    .map_put(atom(env, "path"), handle.path.encode(env))
+                    .unwrap()
+                    .map_put(atom(env, "mode"), handle.mode.as_str().encode(env))
+                    .unwrap()
+                    .map_put(atom(env, "position"), handle.position.encode(env))
+                    .unwrap();
+                tagged(env, "file_handle", &[map])
+            }
+            MontyNode::NamedTuple {
+                type_name,
+                field_names,
+                values,
+            } => {
+                let encoded = self.children(value, values, depth)?;
+                let fields: Vec<Term> = field_names
+                    .iter()
+                    .zip(encoded)
+                    .map(|(fname, val)| {
+                        rustler::types::tuple::make_tuple(env, &[fname.encode(env), val])
+                    })
+                    .collect();
+                tagged(
+                    env,
+                    "named_tuple",
+                    &[type_name.encode(env), fields.encode(env)],
                 )
-                .unwrap()
-                .map_put(
-                    Atom::from_str(env, "name").unwrap().encode(env),
-                    name.encode(env),
-                )
-                .unwrap()
-                .map_put(
-                    Atom::from_str(env, "fields").unwrap().encode(env),
-                    fields_map,
-                )
-                .unwrap()
-                .map_put(
-                    Atom::from_str(env, "field_names").unwrap().encode(env),
-                    field_names_term.encode(env),
-                )
-                .unwrap()
-                .map_put(
-                    Atom::from_str(env, "type_id").unwrap().encode(env),
-                    type_id.encode(env),
-                )
-                .unwrap()
-                .map_put(
-                    Atom::from_str(env, "frozen").unwrap().encode(env),
-                    frozen.encode(env),
-                )
-                .unwrap()
-        }
-        MontyObject::Exception { exc_type, arg } => {
-            let struct_atom = Atom::from_str(env, "Elixir.ExMonty.Exception").unwrap();
-            let type_str = exc_type.to_string();
-            let type_atom = Atom::from_str(env, &snake_case(&type_str)).unwrap();
-            let message = match arg {
-                Some(msg) => msg.encode(env),
-                None => rustler::types::atom::nil().encode(env),
-            };
-            rustler::types::map::map_new(env)
-                .map_put(
-                    Atom::from_str(env, "__struct__").unwrap().encode(env),
-                    struct_atom.encode(env),
-                )
-                .unwrap()
-                .map_put(
-                    Atom::from_str(env, "type").unwrap().encode(env),
-                    type_atom.encode(env),
-                )
-                .unwrap()
-                .map_put(Atom::from_str(env, "message").unwrap().encode(env), message)
-                .unwrap()
-                .map_put(
-                    Atom::from_str(env, "traceback").unwrap().encode(env),
-                    Vec::<Term>::new().encode(env),
-                )
-                .unwrap()
-        }
-        MontyObject::Type(ty) => {
-            let repr = ty.to_string();
-            Atom::from_str(env, &snake_case(&repr))
+            }
+            MontyNode::ClassInstance {
+                class_type,
+                instance_id,
+                attrs,
+            } => match unstable::node(unstable::child(value, *class_type)) {
+                // Host dataclasses round-trip as structs; a class the sandbox
+                // defined has no host counterpart, so it surfaces as its repr.
+                MontyNode::ClassType(class) if class.is_dataclass && class.host_defined => {
+                    self.encode_dataclass(value, class, instance_id, attrs, depth)?
+                }
+                _ => tagged(env, "repr", &[value.py_repr().encode(env)]),
+            },
+            MontyNode::ClassType(_) | MontyNode::Module { .. } => {
+                tagged(env, "repr", &[value.py_repr().encode(env)])
+            }
+            MontyNode::Exception { exc_type, arg } => {
+                let type_atom = atom(env, &snake_case(&exc_type.to_string()));
+                rustler::types::map::map_new(env)
+                    .map_put(
+                        atom(env, "__struct__"),
+                        atom(env, "Elixir.ExMonty.Exception"),
+                    )
+                    .unwrap()
+                    .map_put(atom(env, "type"), type_atom)
+                    .unwrap()
+                    .map_put(atom(env, "message"), optional(env, arg))
+                    .unwrap()
+                    .map_put(atom(env, "traceback"), Vec::<Term>::new().encode(env))
+                    .unwrap()
+            }
+            MontyNode::Type(ty) => Atom::from_str(env, &snake_case(&ty.to_string()))
                 .unwrap_or_else(|_| Atom::from_str(env, "unknown_type").unwrap())
-                .encode(env)
+                .encode(env),
+            MontyNode::BuiltinFunction(_) => atom(env, "builtin_function"),
+            MontyNode::Repr(s) => tagged(env, "repr", &[s.encode(env)]),
+            MontyNode::Cycle(desc) => tagged(env, "cycle", &[desc.encode(env)]),
+            MontyNode::Function {
+                name, docstring, ..
+            } => tagged(
+                env,
+                "function",
+                &[name.encode(env), optional(env, docstring)],
+            ),
+            MontyNode::Date(d) => encode_date(env, d),
+            MontyNode::DateTime(dt) => encode_datetime(env, dt),
+            MontyNode::Time(t) => encode_time(env, t),
+            MontyNode::TimeDelta(td) => encode_timedelta(env, td),
+            MontyNode::TimeZone(tz) => encode_timezone(env, tz),
+        };
+        Ok(term)
+    }
+
+    fn encode_dataclass(
+        &mut self,
+        value: ObjectRef<'_>,
+        class: &unstable::ClassTypeNode,
+        instance_id: &MontyUuid,
+        attrs: &[(NodeId, NodeId)],
+        depth: usize,
+    ) -> NifResult<Term<'a>> {
+        let env = self.env;
+        let mut by_name: Vec<(String, NodeId)> = Vec::with_capacity(attrs.len());
+        for (k, v) in attrs {
+            if let Some(name) = unstable::child(value, *k).as_str() {
+                by_name.push((name.to_owned(), *v));
+            }
         }
-        MontyObject::BuiltinFunction(_) => {
-            Atom::from_str(env, "builtin_function").unwrap().encode(env)
+        // A sandbox dataclass reports its fields in declaration order through
+        // its `==` rule; otherwise the attrs' order is the best we have.
+        let field_names: Vec<String> = match &class.eq {
+            ClassEq::Fields(names) => names.clone(),
+            _ => by_name.iter().map(|(n, _)| n.clone()).collect(),
+        };
+        let mut fields_map = rustler::types::map::map_new(env);
+        for (name, id) in &by_name {
+            let val = self.encode(unstable::child(value, *id), depth + 1)?;
+            fields_map = fields_map.map_put(name.encode(env), val).unwrap();
         }
-        MontyObject::Repr(s) => {
-            let tag = Atom::from_str(env, "repr").unwrap();
-            rustler::types::tuple::make_tuple(env, &[tag.encode(env), s.encode(env)])
+        let field_names_term: Vec<Term> = field_names.iter().map(|s| s.encode(env)).collect();
+        Ok(rustler::types::map::map_new(env)
+            .map_put(
+                atom(env, "__struct__"),
+                atom(env, "Elixir.ExMonty.Dataclass"),
+            )
+            .unwrap()
+            .map_put(atom(env, "name"), class.name.encode(env))
+            .unwrap()
+            .map_put(atom(env, "fields"), fields_map)
+            .unwrap()
+            .map_put(atom(env, "field_names"), field_names_term.encode(env))
+            .unwrap()
+            .map_put(atom(env, "type_id"), format_uuid(&class.id).encode(env))
+            .unwrap()
+            .map_put(
+                atom(env, "instance_id"),
+                format_uuid(instance_id).encode(env),
+            )
+            .unwrap()
+            .map_put(atom(env, "frozen"), false.encode(env))
+            .unwrap())
+    }
+}
+
+fn encode_float<'a>(env: Env<'a>, f: f64) -> Term<'a> {
+    if f.is_infinite() {
+        if f.is_sign_positive() {
+            atom(env, "infinity")
+        } else {
+            atom(env, "neg_infinity")
         }
-        MontyObject::Cycle(_, desc) => {
-            let tag = Atom::from_str(env, "cycle").unwrap();
-            rustler::types::tuple::make_tuple(env, &[tag.encode(env), desc.encode(env)])
-        }
-        MontyObject::Function { name, docstring } => {
-            let tag = Atom::from_str(env, "function").unwrap();
-            let doc = match docstring {
-                Some(d) => d.encode(env),
-                None => rustler::types::atom::nil().encode(env),
-            };
-            rustler::types::tuple::make_tuple(env, &[tag.encode(env), name.encode(env), doc])
-        }
-        MontyObject::Date(d) => encode_date(env, d),
-        MontyObject::DateTime(dt) => encode_datetime(env, dt),
-        MontyObject::TimeDelta(td) => encode_timedelta(env, td),
-        MontyObject::TimeZone(tz) => encode_timezone(env, tz),
-    };
-    Ok(term)
+    } else if f.is_nan() {
+        atom(env, "nan")
+    } else {
+        f.encode(env)
+    }
+}
+
+fn encode_binary<'a>(env: Env<'a>, b: &[u8]) -> NifResult<Term<'a>> {
+    let mut owned = rustler::OwnedBinary::new(b.len()).ok_or_else(|| {
+        rustler::Error::Term(Box::new("failed to allocate binary for bytes value"))
+    })?;
+    owned.as_mut_slice().copy_from_slice(b);
+    Ok(owned.release(env).encode(env))
+}
+
+pub fn format_uuid(id: &MontyUuid) -> String {
+    let b = id.as_bytes();
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn encode_time<'a>(env: Env<'a>, t: &MontyTime) -> Term<'a> {
+    let map = rustler::types::map::map_new(env)
+        .map_put(atom(env, "hour"), t.hour.encode(env))
+        .unwrap()
+        .map_put(atom(env, "minute"), t.minute.encode(env))
+        .unwrap()
+        .map_put(atom(env, "second"), t.second.encode(env))
+        .unwrap()
+        .map_put(atom(env, "microsecond"), t.microsecond.encode(env))
+        .unwrap()
+        .map_put(
+            atom(env, "offset_seconds"),
+            optional(env, &t.offset_seconds),
+        )
+        .unwrap()
+        .map_put(atom(env, "tz_name"), optional(env, &t.timezone_name))
+        .unwrap()
+        .map_put(atom(env, "fold"), t.fold.encode(env))
+        .unwrap();
+    tagged(env, "time", &[map])
 }
 
 fn encode_date<'a>(env: Env<'a>, d: &MontyDate) -> Term<'a> {
@@ -435,21 +504,21 @@ fn decode_monty_object_depth<'a>(
     if term.is_atom() {
         let atom_str: String = term.atom_to_string().map_err(|_| rustler::Error::BadArg)?;
         return match atom_str.as_str() {
-            "nil" => Ok(MontyObject::None),
-            "true" => Ok(MontyObject::Bool(true)),
-            "false" => Ok(MontyObject::Bool(false)),
-            "ellipsis" => Ok(MontyObject::Ellipsis),
-            "not_implemented" => Ok(MontyObject::NotImplemented),
-            "infinity" => Ok(MontyObject::Float(f64::INFINITY)),
-            "neg_infinity" => Ok(MontyObject::Float(f64::NEG_INFINITY)),
-            "nan" => Ok(MontyObject::Float(f64::NAN)),
-            other => Ok(MontyObject::String(other.to_owned())),
+            "nil" => Ok(MontyObject::none()),
+            "true" => Ok(MontyObject::bool(true)),
+            "false" => Ok(MontyObject::bool(false)),
+            "ellipsis" => Ok(MontyObject::ellipsis()),
+            "not_implemented" => Ok(MontyObject::not_implemented()),
+            "infinity" => Ok(MontyObject::float(f64::INFINITY)),
+            "neg_infinity" => Ok(MontyObject::float(f64::NEG_INFINITY)),
+            "nan" => Ok(MontyObject::float(f64::NAN)),
+            other => Ok(MontyObject::string(other)),
         };
     }
 
     // Try i64 first (most common integer case)
     if let Ok(i) = term.decode::<i64>() {
-        return Ok(MontyObject::Int(i));
+        return Ok(MontyObject::int(i));
     }
 
     // Big integer (arbitrary precision)
@@ -457,23 +526,23 @@ fn decode_monty_object_depth<'a>(
         if bi.bits() > (MAX_BIGINT_BYTES as u64) * 8 {
             return Err(bigint_size_error());
         }
-        return Ok(MontyObject::BigInt(bi));
+        return Ok(MontyObject::bigint(bi));
     }
 
     // Float
     if term.is_float() {
         let f: f64 = term.decode()?;
-        return Ok(MontyObject::Float(f));
+        return Ok(MontyObject::float(f));
     }
 
     // Binary/String
     if term.is_binary() {
         if let Ok(s) = term.decode::<String>() {
-            return Ok(MontyObject::String(s));
+            return Ok(MontyObject::string(s));
         }
 
         let binary: rustler::Binary = term.decode()?;
-        return Ok(MontyObject::Bytes(binary.as_slice().to_vec()));
+        return Ok(MontyObject::bytes(binary.as_slice()));
     }
 
     // Tuple - check for tagged tuples first
@@ -492,49 +561,53 @@ fn decode_monty_object_depth<'a>(
                 match tag.as_str() {
                     "bytes" => {
                         let binary: rustler::Binary = elements[1].decode()?;
-                        return Ok(MontyObject::Bytes(binary.as_slice().to_vec()));
+                        return Ok(MontyObject::bytes(binary.as_slice()));
                     }
                     "path" => {
                         let path: String = elements[1].decode()?;
-                        return Ok(MontyObject::Path(path));
+                        return Ok(MontyObject::path(path));
                     }
                     "file_handle" => {
-                        return Ok(MontyObject::FileHandle(decode_file_handle(
+                        return Ok(MontyObject::file_handle(decode_file_handle(
                             env,
                             elements[1],
                         )?));
                     }
                     "repr" => {
                         let repr: String = elements[1].decode()?;
-                        return Ok(MontyObject::Repr(repr));
+                        return Ok(MontyObject::repr(repr));
                     }
                     "function" => {
                         let name: String = elements[1].decode()?;
-                        return Ok(MontyObject::Function {
-                            name,
-                            docstring: None,
-                        });
+                        return Ok(MontyObject::function(name, None));
                     }
                     "date" => {
-                        return Ok(MontyObject::Date(decode_date_fields(env, elements[1])?));
+                        return Ok(MontyObject::date(decode_date_fields(env, elements[1])?));
                     }
                     "datetime" => {
-                        return Ok(MontyObject::DateTime(decode_datetime_fields(
+                        return Ok(MontyObject::datetime(decode_datetime_fields(
                             env,
                             elements[1],
                         )?));
                     }
                     "timedelta" => {
-                        return Ok(MontyObject::TimeDelta(decode_timedelta_fields(
+                        return Ok(MontyObject::timedelta(decode_timedelta_fields(
                             env,
                             elements[1],
                         )?));
                     }
                     "timezone" => {
-                        return Ok(MontyObject::TimeZone(decode_timezone_fields(
+                        return Ok(MontyObject::timezone(decode_timezone_fields(
                             env,
                             elements[1],
                         )?));
+                    }
+                    "time" => {
+                        return Ok(MontyObject::time(decode_time_fields(env, elements[1])?));
+                    }
+                    "decimal" => {
+                        let text: String = elements[1].decode()?;
+                        return Ok(MontyObject::decimal(text));
                     }
                     _ => {}
                 }
@@ -557,7 +630,17 @@ fn decode_monty_object_depth<'a>(
                     } else {
                         Some(elements[2].decode()?)
                     };
-                    return Ok(MontyObject::Function { name, docstring });
+                    return Ok(MontyObject::function(name, docstring));
+                }
+            }
+        }
+        // {:complex, real, imag}
+        if elements.len() == 3 {
+            if let Ok(tag) = elements[0].atom_to_string() {
+                if tag == "complex" {
+                    let real = decode_float(elements[1])?;
+                    let imag = decode_float(elements[2])?;
+                    return Ok(MontyObject::complex(real, imag));
                 }
             }
         }
@@ -591,7 +674,7 @@ fn decode_monty_object_depth<'a>(
                         )));
                     }
                     let bi = BigInt::from_bytes_be(num_sign, bytes);
-                    return Ok(MontyObject::BigInt(bi));
+                    return Ok(MontyObject::bigint(bi));
                 }
             }
         }
@@ -600,7 +683,7 @@ fn decode_monty_object_depth<'a>(
             .iter()
             .map(|t| decode_monty_object_depth(env, *t, depth + 1))
             .collect::<NifResult<Vec<_>>>()?;
-        return Ok(MontyObject::Tuple(items));
+        return Ok(MontyObject::tuple(items));
     }
 
     // List
@@ -610,7 +693,7 @@ fn decode_monty_object_depth<'a>(
             .into_iter()
             .map(|t| decode_monty_object_depth(env, t, depth + 1))
             .collect::<NifResult<Vec<_>>>()?;
-        return Ok(MontyObject::List(items));
+        return Ok(MontyObject::list(items));
     }
 
     // Map - check for MapSet struct
@@ -625,7 +708,7 @@ fn decode_monty_object_depth<'a>(
                     let items: Vec<MontyObject> = iter
                         .map(|(k, _v)| decode_monty_object_depth(env, k, depth + 1))
                         .collect::<NifResult<Vec<_>>>()?;
-                    return Ok(MontyObject::Set(items));
+                    return Ok(MontyObject::set(items));
                 }
                 if struct_name == "Elixir.ExMonty.Dataclass" {
                     return decode_dataclass(env, term, depth);
@@ -782,7 +865,7 @@ pub fn decode_resource_limits(term: Term) -> NifResult<ResourceLimits> {
         // instead of a (caught) NIF panic.
         let duration =
             Duration::try_from_secs_f64(secs).map_err(|_| invalid_limit("max_duration_secs"))?;
-        limits = limits.max_duration(duration);
+        limits = limits.max_feed_duration(duration);
     }
 
     if let Ok(val) = term.map_get(Atom::from_str(env, "max_memory").unwrap().encode(env)) {
@@ -793,6 +876,11 @@ pub fn decode_resource_limits(term: Term) -> NifResult<ResourceLimits> {
     if let Ok(val) = term.map_get(Atom::from_str(env, "gc_interval").unwrap().encode(env)) {
         let n: usize = val.decode().map_err(|_| invalid_limit("gc_interval"))?;
         limits = limits.gc_interval(n);
+    }
+
+    if let Ok(val) = term.map_get(Atom::from_str(env, "max_suspensions").unwrap().encode(env)) {
+        let n: usize = val.decode().map_err(|_| invalid_limit("max_suspensions"))?;
+        limits.max_suspensions = n;
     }
 
     if let Ok(val) = term.map_get(
@@ -843,32 +931,48 @@ fn is_nil_atom(term: Term) -> bool {
 }
 
 pub fn encode_os_function<'a>(env: Env<'a>, func: &OsFunctionCall) -> Term<'a> {
-    let name = match func {
+    atom(env, os_function_atom(func))
+}
+
+/// The atom an os call is surfaced to Elixir as.
+pub fn os_function_atom(func: &OsFunctionCall) -> &'static str {
+    match func {
         OsFunctionCall::Exists(_) => "exists",
         OsFunctionCall::IsFile(_) => "is_file",
         OsFunctionCall::IsDir(_) => "is_dir",
         OsFunctionCall::IsSymlink(_) => "is_symlink",
         OsFunctionCall::ReadText(_) => "read_text",
         OsFunctionCall::ReadBytes(_) => "read_bytes",
+        OsFunctionCall::Stat(_) => "stat",
+        OsFunctionCall::Iterdir(_) => "iterdir",
+        OsFunctionCall::Scan(_) => "scan",
+        OsFunctionCall::Resolve(_) => "resolve",
+        OsFunctionCall::Absolute(_) => "absolute",
         OsFunctionCall::WriteText(_) => "write_text",
-        OsFunctionCall::WriteBytes(_) => "write_bytes",
         OsFunctionCall::AppendText(_) => "append_text",
+        OsFunctionCall::WriteBytes(_) => "write_bytes",
         OsFunctionCall::AppendBytes(_) => "append_bytes",
+        OsFunctionCall::WriteBytesAt(_) => "write_bytes_at",
         OsFunctionCall::Open(_) => "open",
+        OsFunctionCall::CreateExclusive(_) => "create_exclusive",
         OsFunctionCall::Mkdir(_) => "mkdir",
         OsFunctionCall::Unlink(_) => "unlink",
         OsFunctionCall::Rmdir(_) => "rmdir",
-        OsFunctionCall::Iterdir(_) => "iterdir",
-        OsFunctionCall::Stat(_) => "stat",
         OsFunctionCall::Rename(_) => "rename",
-        OsFunctionCall::Resolve(_) => "resolve",
-        OsFunctionCall::Absolute(_) => "absolute",
         OsFunctionCall::Getenv(_) => "getenv",
         OsFunctionCall::GetEnviron => "get_environ",
         OsFunctionCall::DateToday => "date_today",
         OsFunctionCall::DateTimeNow(_) => "datetime_now",
-    };
-    Atom::from_str(env, name).unwrap().encode(env)
+        OsFunctionCall::Urandom(_) => "urandom",
+        OsFunctionCall::Time(_) => "time",
+        OsFunctionCall::Sleep(_) => "sleep",
+        OsFunctionCall::SystemSleep(_) => "system_sleep",
+        OsFunctionCall::AsyncSleep(_) => "async_sleep",
+        OsFunctionCall::AsyncSystemSleep(_) => "async_system_sleep",
+        OsFunctionCall::Import(_) => "import",
+        OsFunctionCall::ImportStubs(_) => "import_stubs",
+        OsFunctionCall::GetTypeHints(_) => "get_type_hints",
+    }
 }
 
 fn map_get_atom<'a>(env: Env<'a>, map: Term<'a>, key: &str) -> NifResult<Term<'a>> {
@@ -1027,11 +1131,7 @@ fn decode_named_tuple<'a>(
             values.push(value);
         }
 
-        return Ok(MontyObject::NamedTuple {
-            type_name,
-            field_names,
-            values,
-        });
+        return Ok(MontyObject::named_tuple(type_name, field_names, values));
     }
 
     if fields_term.is_map() {
@@ -1053,11 +1153,7 @@ fn decode_named_tuple<'a>(
 
         let (field_names, values) = order_named_tuple_fields(&type_name, by_name)?;
 
-        return Ok(MontyObject::NamedTuple {
-            type_name,
-            field_names,
-            values,
-        });
+        return Ok(MontyObject::named_tuple(type_name, field_names, values));
     }
 
     Err(rustler::Error::BadArg)
@@ -1083,12 +1179,15 @@ fn decode_dataclass<'a>(env: Env<'a>, term: Term<'a>, depth: usize) -> NifResult
     // `type_id` must be absent, nil, or a non-negative integer (u64). A
     // present-but-malformed value is rejected rather than coerced to 0.
     let type_id_key = Atom::from_str(env, "type_id").unwrap().encode(env);
-    let type_id: u64 = match term.map_get(type_id_key) {
-        Err(_) => 0,
-        Ok(t) if is_nil_atom(t) => 0, // nil / unset
-        Ok(t) => t
-            .decode::<u64>()
-            .map_err(|_| invalid_dataclass("type_id must be a non-negative integer or nil"))?,
+    let type_id: Option<MontyUuid> = match term.map_get(type_id_key) {
+        Err(_) => None,
+        Ok(t) if is_nil_atom(t) => None, // nil / unset
+        Ok(t) => Some(
+            t.decode::<String>()
+                .ok()
+                .and_then(|s| MontyUuid::parse(&s))
+                .ok_or_else(|| invalid_dataclass("type_id must be a uuid string or nil"))?,
+        ),
     };
 
     let fields_key = Atom::from_str(env, "fields").unwrap().encode(env);
@@ -1103,7 +1202,7 @@ fn decode_dataclass<'a>(env: Env<'a>, term: Term<'a>, depth: usize) -> NifResult
         let key_str: String = k.decode()?;
         let val = decode_monty_object_depth(env, v, depth + 1)?;
         derived_field_names.push(key_str.clone());
-        pairs.push((MontyObject::String(key_str), val));
+        pairs.push((MontyObject::string(key_str), val));
     }
 
     // `field_names`, when present and non-nil, must be a proper list of
@@ -1126,12 +1225,100 @@ fn decode_dataclass<'a>(env: Env<'a>, term: Term<'a>, depth: usize) -> NifResult
         ));
     }
 
-    Ok(MontyObject::Dataclass {
-        name,
-        type_id,
-        field_names,
-        attrs: DictPairs::from(pairs),
-        frozen,
+    // Order the attrs by declaration so the sandbox sees them as declared.
+    let mut by_name: HashMap<String, MontyObject> = pairs
+        .into_iter()
+        .filter_map(|(k, v)| k.as_ref().as_str().map(|s| (s.to_owned(), v)))
+        .collect();
+    let attrs: Vec<(MontyObject, MontyObject)> = field_names
+        .iter()
+        .filter_map(|n| {
+            by_name
+                .remove(n)
+                .map(|v| (MontyObject::string(n.clone()), v))
+        })
+        .collect();
+
+    // Monty keeps one type object per class id, so instances of a class must
+    // share it: an explicit `type_id` is that uuid, otherwise it is derived
+    // from the name. `frozen` no longer has a boundary representation (host
+    // classes are proxies whose attribute writes stay in the sandbox), so it
+    // is accepted for compatibility and ignored.
+    let _ = frozen;
+    let class_id = match type_id {
+        Some(id) => id,
+        None => name_uuid(&name),
+    };
+    let instance_key = Atom::from_str(env, "instance_id").unwrap().encode(env);
+    let instance_id = match term.map_get(instance_key) {
+        Err(_) => next_instance_id(),
+        Ok(t) if is_nil_atom(t) => next_instance_id(),
+        Ok(t) => t
+            .decode::<String>()
+            .ok()
+            .and_then(|s| MontyUuid::parse(&s))
+            .ok_or_else(|| invalid_dataclass("instance_id must be a uuid string or nil"))?,
+    };
+    let class = MontyObject::class_type(name, class_id, true, true, Vec::new());
+    Ok(MontyObject::class_instance(class, instance_id, attrs))
+}
+
+/// A stable class id for a host dataclass named `name` (FNV-1a, 128-bit).
+fn name_uuid(name: &str) -> MontyUuid {
+    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
+    for b in b"ex_monty.dataclass:".iter().chain(name.as_bytes()) {
+        hash ^= u128::from(*b);
+        hash = hash.wrapping_mul(0x0000000001000000000000000000013B);
+    }
+    MontyUuid::from_random_bytes(hash.to_be_bytes())
+}
+
+/// A fresh identity for a host-created instance. Unique within the VM, which
+/// is all monty needs to tell instances apart.
+fn next_instance_id() -> MontyUuid {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(std::process::id().into());
+        h.finish()
+    });
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    MontyUuid::from_random_bytes(((u128::from(seed) << 64) | u128::from(n)).to_be_bytes())
+}
+
+fn decode_float(term: Term) -> NifResult<f64> {
+    if let Ok(f) = term.decode::<f64>() {
+        return Ok(f);
+    }
+    if let Ok(i) = term.decode::<i64>() {
+        return Ok(i as f64);
+    }
+    match term.atom_to_string().as_deref() {
+        Ok("infinity") => Ok(f64::INFINITY),
+        Ok("neg_infinity") => Ok(f64::NEG_INFINITY),
+        Ok("nan") => Ok(f64::NAN),
+        _ => Err(rustler::Error::BadArg),
+    }
+}
+
+fn decode_time_fields<'a>(env: Env<'a>, term: Term<'a>) -> NifResult<MontyTime> {
+    if !term.is_map() {
+        return Err(rustler::Error::BadArg);
+    }
+    let fold = match term.map_get(atom(env, "fold")) {
+        Ok(t) => t.decode()?,
+        Err(_) => 0,
+    };
+    Ok(MontyTime {
+        hour: map_get_atom(env, term, "hour")?.decode()?,
+        minute: map_get_atom(env, term, "minute")?.decode()?,
+        second: map_get_atom(env, term, "second")?.decode()?,
+        microsecond: map_get_atom(env, term, "microsecond")?.decode()?,
+        offset_seconds: map_get_optional_i32(env, term, "offset_seconds")?,
+        timezone_name: map_get_optional_string(env, term, "tz_name")?,
+        fold,
     })
 }
 

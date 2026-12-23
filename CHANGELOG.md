@@ -1,5 +1,55 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **Updated monty from v0.0.21 to v1.7.0** (pinned to `46a2daa8`). Upstream
+  replaced the `MontyObject` enum with a graph-backed value type, and
+  `MontyRun` is no longer `Sync`; the NIF now encodes values by walking the
+  graph (each shared node once) and keeps runners behind a mutex.
+- Snapshot and runner dumps are CBOR (postcard can't decode monty's untagged
+  enums), with the snapshot headers bumped to `EXMS\x03` / `EXMF\x03`: dumps
+  from 0.6 fail to load with a clean error.
+
+### Added
+
+- **Imports from files.** `import name` for a module the sandbox doesn't
+  bundle runs `name/__init__.py` or `name.py` from the working directory, and
+  package submodules from the package's directory. By default candidates are
+  read through the `:read_text` os handler, then the mounts; an `:import` os
+  handler (`[module, search_path]` → `{:module_file, path, source}` |
+  `:not_found` | error) takes over the search. See `ExMonty.Sandbox` and
+  `ExMonty.Sandbox.import_candidates/2`. Relative imports arrive with monty
+  v1.8.
+- `:cwd` option for `ExMonty.compile/2` and `ExMonty.Sandbox.run/2`: relative
+  paths resolve against it, and top-level imports search it.
+- `:max_suspensions` limit (monty's cap on host calls per run, 1000 by default).
+- New os calls surfaced to handlers: `:write_bytes_at` (binary writes at a
+  handle's position, supported by `ExMonty.PseudoFS`), `:scan`,
+  `:create_exclusive`, `:urandom`, `:time`, `:sleep`, `:async_sleep`,
+  `:import`, `:import_stubs`, `:get_type_hints`. Clocks and sleeps stay
+  host-mediated, so a sandbox without a handler can't read the host clock or
+  block a scheduler.
+- `{:time, map}`, `{:complex, real, imag}` and `{:decimal, string}` values.
+- `ExMonty.FunctionCall.object_id` and `ExMonty.Dataclass.instance_id`: method
+  calls are routed to their receiver by id, and `ExMonty.Sandbox` passes the
+  receiver as the first argument as before.
+
+### Breaking
+
+- **`ExMonty.Dataclass.type_id` is a uuid string** (was an integer), and
+  `:frozen` is no longer enforced: monty passes host dataclasses as proxies,
+  whose attribute writes stay in the sandbox.
+- **Mounts can't overlap on the host**: adding a mount whose host directory
+  is, contains or is inside another mount's returns
+  `{:error, :overlapping_host_path}` (upstream #741).
+- File handles report CPython's type names (`TextIOWrapper`, not
+  `_io.TextIOWrapper`).
+- Binary writes on open handles arrive as `:write_bytes_at` (path, offset,
+  data) instead of `:write_bytes`; custom os handlers that serve binary
+  `open()` writes need to handle it.
+
 ## 0.6.0 - 2026-08-12
 
 ### Changed

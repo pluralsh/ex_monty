@@ -141,8 +141,9 @@ defmodule ExMonty.MountSandboxTest do
 
   describe "routing" do
     test "longest-prefix wins", %{tmp: tmp} do
+      # nested virtual paths over separate host directories: host directories may not overlap
       data = Path.join(tmp, "data")
-      data_users = Path.join(data, "users")
+      data_users = Path.join(tmp, "users")
       File.mkdir_p!(data)
       File.mkdir_p!(data_users)
       File.write!(Path.join(data_users, "alice.txt"), "from data/users mount")

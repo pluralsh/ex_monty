@@ -481,7 +481,9 @@ re.match(r"\d+", "42")      # match object
 ```
 
 Available modules: `math`, `json`, `re`, `os` (host-mediated), `pathlib`
-(host-mediated), `datetime` (host-mediated for `today()` / `now()`).
+(host-mediated), `datetime` (host-mediated for `today()` / `now()`), and
+modules imported from `.py` files (see "Importing Modules From Files" in
+`ExMonty.Sandbox`).
 
 ### Syntax
 

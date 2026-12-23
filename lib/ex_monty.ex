@@ -140,6 +140,10 @@ defmodule ExMonty do
 
     * `:inputs` - list of input variable names (default: `[]`)
     * `:script_name` - name for the script in tracebacks (default: `"main.py"`)
+    * `:cwd` - absolute virtual working directory (default: `"/"`). Relative
+      paths resolve against it, `os.getcwd()` reports it, and a top-level
+      `import name` searches it for `name/__init__.py` or `name.py` (see
+      `ExMonty.Sandbox` for how imports are answered).
 
   ## Examples
 
@@ -151,11 +155,12 @@ defmodule ExMonty do
   def compile(code, opts \\ []) do
     inputs = opts |> Keyword.get(:inputs, []) |> Enum.map(&to_string/1)
     script_name = opts |> Keyword.get(:script_name, "main.py") |> to_string()
+    cwd = opts |> Keyword.get(:cwd) |> then(&(&1 && to_string(&1)))
 
     with :ok <- validate_name_list("inputs", inputs) do
       inputs = Enum.sort(inputs)
 
-      case Native.compile(code, script_name, inputs) do
+      case Native.compile(code, script_name, inputs, cwd) do
         {:ok, runner} -> {:ok, runner}
         {:error, reason} -> {:error, reason}
         runner when is_reference(runner) -> {:ok, runner}

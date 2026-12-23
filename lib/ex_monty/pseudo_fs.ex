@@ -42,6 +42,7 @@ defmodule ExMonty.PseudoFS do
   | `Path.write_bytes(data)`  | `:write_bytes`| Creates parent dirs            |
   | text file `.write()` in append mode | `:append_text` | Creates file if missing |
   | binary file `.write()` in append mode | `:append_bytes` | Creates file if missing |
+  | binary file `.write()` in write/update modes | `:write_bytes_at` | Overwrites at the handle's position; the file must exist and the offset can't pass its end |
   | `open(path, mode)`        | `:open`       | Supports `r`, `w`, `a` and binary variants |
   | `Path.mkdir()`            | `:mkdir`      | Supports `parents`, `exist_ok` |
   | `Path.unlink()`           | `:unlink`     |                                |
@@ -253,6 +254,32 @@ defmodule ExMonty.PseudoFS do
 
   defp dispatch(fs, :append_bytes, [path, content | _], _kwargs) when is_binary(content) do
     append_bytes(fs, extract_path(path), content)
+  end
+
+  defp dispatch(fs, :write_bytes_at, [path, offset, {:bytes, content} | _], _kwargs)
+       when is_integer(offset) and offset >= 0 and is_binary(content) do
+    path = extract_path(path)
+
+    case Map.fetch(fs.files, path) do
+      {:ok, {existing, _mode}} when offset > byte_size(existing) ->
+        {fs, {:error, :value_error, "write offset #{offset} is past the end of '#{path}'"}}
+
+      {:ok, {existing, mode}} ->
+        <<head::binary-size(offset), rest::binary>> = existing
+
+        tail =
+          binary_part(
+            rest,
+            min(byte_size(content), byte_size(rest)),
+            max(byte_size(rest) - byte_size(content), 0)
+          )
+
+        new_fs = %{fs | files: Map.put(fs.files, path, {head <> content <> tail, mode})}
+        {new_fs, {:ok, byte_size(content)}}
+
+      :error ->
+        file_not_found(path)
+    end
   end
 
   defp dispatch(fs, :open, [path, mode | _], _kwargs) when mode in ["r", "rb"] do

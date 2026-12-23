@@ -15,26 +15,26 @@ fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Wrapper around MontyRun for use as a Rustler resource.
-/// MontyRun is Clone, so we can share it safely.
+///
+/// MontyRun is `Send` but not `Sync` (its intern tables use interior
+/// mutability), while a resource may be shared across schedulers, so it sits
+/// behind a mutex. Every run starts from a clone taken under the lock, so a
+/// runner is never executed in place.
 pub struct RunnerResource {
-    runner: MontyRun,
+    runner: Mutex<MontyRun>,
     input_names: Vec<String>,
 }
 
 impl RunnerResource {
     pub fn new(runner: MontyRun, input_names: Vec<String>) -> Self {
         Self {
-            runner,
+            runner: Mutex::new(runner),
             input_names,
         }
     }
 
-    pub fn runner(&self) -> &MontyRun {
-        &self.runner
-    }
-
     pub fn clone_runner(&self) -> MontyRun {
-        self.runner.clone()
+        lock_recover(&self.runner).clone()
     }
 
     pub fn input_names(&self) -> &[String] {
@@ -70,6 +70,8 @@ pub struct SnapshotState {
 pub enum SnapshotTag {
     FunctionCall,
     OsCall,
+    /// An `import` os call, which also takes a module file or not-found.
+    Import,
     NameLookup,
 }
 
@@ -101,7 +103,10 @@ impl SnapshotResource {
             .as_ref()
             .map(|state| match &state.snapshot {
                 SnapshotKind::FunctionCall(_) => SnapshotTag::FunctionCall,
-                SnapshotKind::OsCall(_) => SnapshotTag::OsCall,
+                SnapshotKind::OsCall(call) => match call.function_call {
+                    monty_types::OsFunctionCall::Import(_) => SnapshotTag::Import,
+                    _ => SnapshotTag::OsCall,
+                },
                 SnapshotKind::NameLookup(_) => SnapshotTag::NameLookup,
             })
     }

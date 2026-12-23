@@ -30,6 +30,7 @@ mod atoms {
         host_path_not_directory,
         host_path_canonicalize_failed,
         already_mounted,
+        overlapping_host_path,
         // Mode tags
         read_only,
         read_write,
@@ -286,6 +287,9 @@ fn classify_mount_error(err: &monty_fs::MountError) -> Atom {
                 atoms::invalid_virtual_path()
             }
         }
+        // Two mounts of one host directory (or one inside the other) would
+        // let the weaker mode's view of a file win, so upstream refuses them.
+        MountError::OverlappingMounts { .. } => atoms::overlapping_host_path(),
         // Other MountError variants (NoMountPoint, PathEscape, ReadOnly,
         // CrossMountRename, Io, InvalidUtf8, WriteLimitExceeded) don't
         // surface from MountTable::mount; they come from handle_os_call.

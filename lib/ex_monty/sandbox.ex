@@ -149,6 +149,8 @@ defmodule ExMonty.Sandbox do
       `PermissionError`.
     * `:limits` - resource limits map (default: `nil`)
     * `:script_name` - script name for tracebacks (default: `"main.py"`)
+    * `:cwd` - absolute virtual working directory: relative paths resolve
+      against it and top-level imports search it (default: `"/"`)
     * `:callback_timeout` - maximum milliseconds for each external callback
       (default: `10_000`; use `:infinity` to disable). Callbacks run in isolated,
       monitored processes, so `self()` and the process dictionary refer to the
@@ -188,6 +190,7 @@ defmodule ExMonty.Sandbox do
     os_handlers = opts |> Keyword.get(:os, %{}) |> normalize_os_handlers()
     limits = Keyword.get(opts, :limits, nil)
     script_name = Keyword.get(opts, :script_name, "main.py")
+    cwd = Keyword.get(opts, :cwd)
     mounts = Keyword.get(opts, :mounts)
     callback_timeout = Keyword.get(opts, :callback_timeout, @default_callback_timeout)
 
@@ -195,7 +198,8 @@ defmodule ExMonty.Sandbox do
 
     compile_opts = [
       inputs: input_names,
-      script_name: script_name
+      script_name: script_name,
+      cwd: cwd
     ]
 
     with :ok <- validate_callback_timeout(callback_timeout),
@@ -205,7 +209,8 @@ defmodule ExMonty.Sandbox do
         functions: functions,
         os: os_handlers,
         mounts: mounts,
-        callback_timeout: callback_timeout
+        callback_timeout: callback_timeout,
+        instances: %{}
       })
     end
   end
@@ -266,7 +271,7 @@ defmodule ExMonty.Sandbox do
 
       {:function_call, %ExMonty.FunctionCall{} = call, snapshot, output} ->
         acc_output = [output | acc_output]
-        result = dispatch_function(call.name, call.args, call.kwargs, state)
+        {state, result} = function_result(call.name, call.args, call.kwargs, state)
 
         case resume_from(snapshot, result, state) do
           {:ok, next_progress} ->
@@ -278,7 +283,15 @@ defmodule ExMonty.Sandbox do
 
       {:method_call, %ExMonty.FunctionCall{} = call, snapshot, output} ->
         acc_output = [output | acc_output]
-        result = dispatch_function(call.name, call.args, call.kwargs, state)
+
+        {state, result} =
+          case Map.fetch(state.instances, call.object_id) do
+            {:ok, receiver} ->
+              function_result(call.name, [receiver | call.args], call.kwargs, state)
+
+            :error ->
+              {state, {:error, :attribute_error, "unknown receiver for method '#{call.name}'"}}
+          end
 
         case resume_from(snapshot, result, state) do
           {:ok, next_progress} ->
@@ -307,6 +320,65 @@ defmodule ExMonty.Sandbox do
       {:complete, value, output} ->
         {:ok, value, acc_output |> Enum.reverse([output]) |> IO.iodata_to_binary()}
     end
+  end
+
+  # Host dataclasses are proxies in the sandbox: their method calls are routed
+  # back by instance id, so remember each instance a handler hands over, with
+  # a fresh id (a handler returning an updated copy makes a new instance).
+  defp function_result(name, args, kwargs, state) do
+    case dispatch_function(name, args, kwargs, state) do
+      {:ok, value} ->
+        {value, instances} = register_instances(value, state.instances)
+        {%{state | instances: instances}, {:ok, value}}
+
+      error ->
+        {state, error}
+    end
+  end
+
+  defp register_instances(%ExMonty.Dataclass{fields: fields} = dc, instances)
+       when is_map(fields) do
+    {fields, instances} =
+      Enum.reduce(fields, {%{}, instances}, fn {k, v}, {acc, instances} ->
+        {v, instances} = register_instances(v, instances)
+        {Map.put(acc, k, v), instances}
+      end)
+
+    id = uuid4()
+    dc = %{dc | fields: fields, instance_id: id}
+    {dc, Map.put(instances, id, dc)}
+  end
+
+  defp register_instances(%_{} = struct, instances), do: {struct, instances}
+
+  defp register_instances(map, instances) when is_map(map) do
+    Enum.reduce(map, {%{}, instances}, fn {k, v}, {acc, instances} ->
+      {v, instances} = register_instances(v, instances)
+      {Map.put(acc, k, v), instances}
+    end)
+  end
+
+  defp register_instances(list, instances) when is_list(list) do
+    Enum.map_reduce(list, instances, &register_instances/2)
+  end
+
+  defp register_instances(tuple, instances) when is_tuple(tuple) and tuple_size(tuple) <= 16 do
+    {items, instances} =
+      tuple |> Tuple.to_list() |> Enum.map_reduce(instances, &register_instances/2)
+
+    {List.to_tuple(items), instances}
+  end
+
+  defp register_instances(value, instances), do: {value, instances}
+
+  defp uuid4 do
+    <<a::48, _::4, b::12, _::2, c::62>> = :crypto.strong_rand_bytes(16)
+
+    <<a::48, 4::4, b::12, 2::2, c::62>>
+    |> Base.encode16(case: :lower)
+    |> then(fn <<p1::binary-8, p2::binary-4, p3::binary-4, p4::binary-4, p5::binary-12>> ->
+      Enum.join([p1, p2, p3, p4, p5], "-")
+    end)
   end
 
   defp resolve_name(name, state) do
@@ -357,7 +429,127 @@ defmodule ExMonty.Sandbox do
     end
   end
 
-  defp dispatch_os(function, args, kwargs, state) do
+  @doc """
+  The files an `import` of `module` may be read from, in search order: for
+  each directory of `search_path`, `name/__init__.py` then `name.py`.
+
+  A module name with a component that isn't an identifier has none, and only
+  the first 32 absolute directories are searched. Paths are not normalized.
+  """
+  @spec import_candidates(String.t(), [String.t()]) :: [String.t()]
+  def import_candidates(module, search_path) when is_binary(module) and is_list(search_path),
+    do: ExMonty.Native.import_candidates(module, search_path)
+
+  defp dispatch_os(:import, args, kwargs, state) do
+    if has_os_handler?(state, :import) do
+      {state, import_handler_result(args, kwargs, state)}
+    else
+      find_module_file(args, state)
+    end
+  end
+
+  defp dispatch_os(function, args, kwargs, state),
+    do: dispatch_os_handler(function, args, kwargs, state)
+
+  defp has_os_handler?(%{os: %ExMonty.PseudoFS{}}, function), do: function != :import
+
+  defp has_os_handler?(state, function) do
+    (is_map(state.os) and Map.has_key?(state.os, function)) or
+      (state.handler != nil and function_exported?(state.handler, :handle_os, 3))
+  end
+
+  # an :import handler answers with a module file, :not_found, a host module
+  # value or an error, so its result isn't normalized like other os calls'
+  defp import_handler_result(args, kwargs, state) do
+    invoke = fn ->
+      case state.os do
+        %{import: fun} -> fun.(args, kwargs)
+        _ -> state.handler.handle_os(:import, args, kwargs)
+      end
+    end
+
+    case invoke_callback(invoke, state.callback_timeout) do
+      {:ok, {:module_file, path, source} = file} when is_binary(path) and is_binary(source) ->
+        file
+
+      {:ok, :not_found} ->
+        :not_found
+
+      {:ok, {:ok, :not_found}} ->
+        :not_found
+
+      {:ok, {:ok, {:module_file, _, _} = file}} ->
+        file
+
+      {:ok, result} ->
+        normalize_handler_result(result)
+
+      {:error, _, _} = error ->
+        error
+    end
+  end
+
+  # The default search: each candidate is read through the `:read_text`
+  # handler, then the mounts if the handler doesn't serve it, in monty's
+  # order, so a handler can serve or shadow a module without a mount.
+  defp find_module_file([module, search_path], state)
+       when is_binary(module) and is_list(search_path) do
+    module
+    |> import_candidates(search_path)
+    |> Enum.reduce_while({state, :not_found}, fn path, {state, acc} ->
+      {state, read} = read_module(path, state)
+
+      case read do
+        {:ok, source} when is_binary(source) -> {:halt, {state, {:module_file, path, source}}}
+        {:ok, _} -> {:halt, {state, invalid_module_source()}}
+        :missing -> {:cont, {state, acc}}
+        {:error, _, _} = error -> {:halt, {state, error}}
+      end
+    end)
+  end
+
+  defp find_module_file(_args, state),
+    do: {state, {:error, :runtime_error, "invalid import call"}}
+
+  defp invalid_module_source,
+    do:
+      {:error, :runtime_error,
+       "invalid return type: Path.read_text for an import must return a str"}
+
+  @missing_module_errors [
+    :file_not_found_error,
+    :permission_error,
+    :not_a_directory_error,
+    :is_a_directory_error
+  ]
+
+  defp read_module(path, state) do
+    {state, result} =
+      if has_os_handler?(state, :read_text) do
+        dispatch_os_handler(:read_text, [{:path, path}], %{}, state)
+      else
+        {state, :no_handler}
+      end
+
+    case result do
+      {:error, type, _} when type in @missing_module_errors -> {state, :missing}
+      :no_handler -> {state, read_module_from_mounts(path, state)}
+      result -> {state, result}
+    end
+  end
+
+  defp read_module_from_mounts(_path, %{lease: nil}), do: :missing
+
+  defp read_module_from_mounts(path, %{lease: lease}) do
+    case ExMonty.Native.mount_read_module(lease.ref, path) do
+      {:ok, source} -> {:ok, source}
+      :missing -> :missing
+      :not_handled -> :missing
+      %ExMonty.Exception{type: type, message: message} -> {:error, type, message || ""}
+    end
+  end
+
+  defp dispatch_os_handler(function, args, kwargs, state) do
     os = state.os
 
     {new_os, result} =
@@ -608,7 +800,17 @@ defmodule ExMonty.Sandbox do
     "getenv" => :getenv,
     "get_environ" => :get_environ,
     "date_today" => :date_today,
-    "datetime_now" => :datetime_now
+    "datetime_now" => :datetime_now,
+    "scan" => :scan,
+    "write_bytes_at" => :write_bytes_at,
+    "create_exclusive" => :create_exclusive,
+    "urandom" => :urandom,
+    "time" => :time,
+    "sleep" => :sleep,
+    "async_sleep" => :async_sleep,
+    "import" => :import,
+    "import_stubs" => :import_stubs,
+    "get_type_hints" => :get_type_hints
   }
 
   defp normalize_os_handlers(%ExMonty.PseudoFS{} = fs), do: fs

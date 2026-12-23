@@ -1,8 +1,8 @@
 use monty::RunProgress;
 use monty_fs::MountCallOutcome;
 use monty_types::{
-    ExcType, ExtFunctionResult, MontyException, MontyObject, NameLookupResult, OsFunctionCall,
-    PrintWriter, ResourceTracker,
+    CallArgs, ExcType, ExtFunctionResult, ImportArgs, ModuleFile, ModuleRead, MontyException,
+    MontyPath, NameLookupResult, OsFunctionCall, PrintWriter, ResourceTracker,
 };
 use rustler::types::atom::Atom;
 use rustler::{Encoder, Env, NifResult, ResourceArc, Term};
@@ -35,6 +35,7 @@ fn decode_resume_result<'a>(
         SnapshotTag::FunctionCall | SnapshotTag::OsCall => {
             Ok(DecodedResume::Ext(decode_external_result(env, result)?))
         }
+        SnapshotTag::Import => Ok(DecodedResume::Ext(decode_import_result(env, result)?)),
     }
 }
 
@@ -157,7 +158,7 @@ fn encode_run_progress<'a>(
 
     match progress {
         RunProgress::FunctionCall(call) => {
-            let tag = if call.method_call {
+            let tag = if call.object_id.is_some() {
                 Atom::from_str(env, "method_call").unwrap()
             } else {
                 Atom::from_str(env, "function_call").unwrap()
@@ -166,7 +167,7 @@ fn encode_run_progress<'a>(
                 env,
                 &call.function_name,
                 &call.args,
-                &call.kwargs,
+                call.object_id.as_ref(),
                 call.call_id,
             )?;
             let snapshot_ref = ResourceArc::new(SnapshotResource::new(
@@ -187,8 +188,8 @@ fn encode_run_progress<'a>(
             let tag = Atom::from_str(env, "os_call").unwrap();
             // `to_args` consumes the call value, so clone it for the Elixir-facing
             // view and keep the original in the snapshot for resume/on_no_handler.
-            let (args, kwargs) = call.function_call.clone().to_args();
-            let call_term = encode_os_call(env, &call.function_call, &args, &kwargs, call.call_id)?;
+            let args = call.function_call.clone().to_args();
+            let call_term = encode_os_call(env, &call.function_call, &args, call.call_id)?;
             let snapshot_ref = ResourceArc::new(SnapshotResource::new(
                 SnapshotKind::OsCall(call),
                 output_budget,
@@ -243,17 +244,17 @@ fn encode_run_progress<'a>(
 fn encode_function_call<'a>(
     env: Env<'a>,
     name: &str,
-    args: &[MontyObject],
-    kwargs: &[(MontyObject, MontyObject)],
+    args: &CallArgs,
+    object_id: Option<&monty_types::MontyUuid>,
     call_id: u32,
 ) -> NifResult<Term<'a>> {
     let struct_atom = Atom::from_str(env, "Elixir.ExMonty.FunctionCall").unwrap();
 
-    let args_term: Vec<Term> = args
-        .iter()
-        .map(|a| types::encode_monty_object(env, a))
-        .collect::<NifResult<Vec<_>>>()?;
-    let kwargs_term = encode_kwargs(env, kwargs)?;
+    let (args_term, kwargs_term) = encode_call_args(env, args)?;
+    let object_id_term = match object_id {
+        Some(id) => types::format_uuid(id).encode(env),
+        None => rustler::types::atom::nil().encode(env),
+    };
 
     Ok(rustler::types::map::map_new(env)
         .map_put(
@@ -280,24 +281,24 @@ fn encode_function_call<'a>(
             Atom::from_str(env, "call_id").unwrap().encode(env),
             call_id.encode(env),
         )
+        .unwrap()
+        .map_put(
+            Atom::from_str(env, "object_id").unwrap().encode(env),
+            object_id_term,
+        )
         .unwrap())
 }
 
 fn encode_os_call<'a>(
     env: Env<'a>,
     function: &OsFunctionCall,
-    args: &[MontyObject],
-    kwargs: &[(MontyObject, MontyObject)],
+    args: &CallArgs,
     call_id: u32,
 ) -> NifResult<Term<'a>> {
     let struct_atom = Atom::from_str(env, "Elixir.ExMonty.OsCall").unwrap();
 
     let func_term = types::encode_os_function(env, function);
-    let args_term: Vec<Term> = args
-        .iter()
-        .map(|a| types::encode_monty_object(env, a))
-        .collect::<NifResult<Vec<_>>>()?;
-    let kwargs_term = encode_kwargs(env, kwargs)?;
+    let (args_term, kwargs_term) = encode_call_args(env, args)?;
 
     Ok(rustler::types::map::map_new(env)
         .map_put(
@@ -327,15 +328,100 @@ fn encode_os_call<'a>(
         .unwrap())
 }
 
-fn encode_kwargs<'a>(env: Env<'a>, kwargs: &[(MontyObject, MontyObject)]) -> NifResult<Term<'a>> {
+/// A call's positional args as a list term and its kwargs as a map term.
+fn encode_call_args<'a>(env: Env<'a>, args: &CallArgs) -> NifResult<(Term<'a>, Term<'a>)> {
+    let positional: Vec<Term> = args
+        .args()
+        .map(|a| types::encode_object_ref(env, a))
+        .collect::<NifResult<Vec<_>>>()?;
     let mut map = rustler::types::map::map_new(env);
-    for (k, v) in kwargs {
+    for (k, v) in args.kwargs() {
         // kwargs keys are typically strings in Python
-        let key = types::encode_monty_object(env, k)?;
-        let val = types::encode_monty_object(env, v)?;
+        let key = types::encode_object_ref(env, k)?;
+        let val = types::encode_object_ref(env, v)?;
         map = map.map_put(key, val).unwrap();
     }
-    Ok(map)
+    Ok((positional.encode(env), map))
+}
+
+/// Decodes the host's answer to an `import` call: a module file
+/// `{:module_file, path, source}`, `:not_found` (raised as
+/// `ModuleNotFoundError`), or anything an os call takes — a host module
+/// value or an exception.
+fn decode_import_result<'a>(env: Env<'a>, term: Term<'a>) -> NifResult<ExtFunctionResult> {
+    if term.is_atom() && matches!(term.atom_to_string().as_deref(), Ok("not_found")) {
+        return Ok(ExtFunctionResult::NotFound("import".to_owned()));
+    }
+    if let Ok(elements) = rustler::types::tuple::get_tuple(term) {
+        if let [tag, path, source] = elements.as_slice() {
+            if matches!(tag.atom_to_string().as_deref(), Ok("module_file")) {
+                let path: String = path.decode().map_err(|_| invalid_module_file())?;
+                let source: String = source.decode().map_err(|_| invalid_module_file())?;
+                if !path.starts_with('/') || !path.ends_with(".py") || path.contains('\0') {
+                    return Err(invalid_module_file());
+                }
+                return Ok(ExtFunctionResult::ModuleFile(ModuleFile { path, source }));
+            }
+        }
+    }
+    decode_external_result(env, term)
+}
+
+fn invalid_module_file() -> rustler::Error {
+    rustler::Error::Term(Box::new(
+        "module file must be {:module_file, absolute_py_path, source_string}",
+    ))
+}
+
+/// The files an `import` of `module` may be read from, in search order: per
+/// directory of `search_path`, `name/__init__.py` then `name.py`. Invalid
+/// module names have none, and only the first `MAX_SEARCH_DIRS` absolute
+/// directories are searched, exactly as monty's own hosts search.
+#[rustler::nif]
+fn import_candidates(module: String, search_path: Vec<String>) -> Vec<String> {
+    ImportArgs {
+        module,
+        search_path,
+    }
+    .candidates()
+    .collect()
+}
+
+/// Reads one import candidate through a mount lease: `{:ok, source}`,
+/// `{:error, type, message}`, or `:not_handled` when no mount covers `path`.
+#[rustler::nif(schedule = "DirtyIo")]
+fn mount_read_module<'a>(
+    env: Env<'a>,
+    lease: ResourceArc<MountLease>,
+    path: String,
+) -> NifResult<Term<'a>> {
+    let mut guard = match lease.table.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let table = guard
+        .as_mut()
+        .ok_or_else(|| rustler::Error::Term(Box::new("mount lease has been released")))?;
+    // Classify the read the way monty's own hosts do for imports.
+    let read = match table.handle_os_call(OsFunctionCall::ReadText(MontyPath::new(path))) {
+        MountCallOutcome::Handled(Ok(obj)) => {
+            ModuleRead::from_result(ExtFunctionResult::Return(obj))
+        }
+        MountCallOutcome::Handled(Err(err)) => ModuleRead::from_exception(err.into_exception()),
+        MountCallOutcome::NotHandled(_) => ModuleRead::NotHandled,
+    };
+    Ok(match read {
+        ModuleRead::Text(text) => rustler::types::tuple::make_tuple(
+            env,
+            &[
+                Atom::from_str(env, "ok").unwrap().encode(env),
+                text.encode(env),
+            ],
+        ),
+        ModuleRead::Missing => Atom::from_str(env, "missing").unwrap().encode(env),
+        ModuleRead::NotHandled => Atom::from_str(env, "not_handled").unwrap().encode(env),
+        ModuleRead::Error(exc) => error::encode_monty_exception(env, &exc),
+    })
 }
 
 fn decode_external_result<'a>(env: Env<'a>, term: Term<'a>) -> NifResult<ExtFunctionResult> {
@@ -528,7 +614,8 @@ fn resume_with_mounts<'a>(
     // upstream's canonical `OsFunction::on_no_handler` exception before
     // resuming. For other snapshot kinds, decode the result *before* consuming
     // the snapshot so a malformed result leaves it intact for a retry.
-    let no_handler = matches!(kind, SnapshotTag::OsCall) && is_no_handler_atom(result);
+    let no_handler =
+        matches!(kind, SnapshotTag::OsCall | SnapshotTag::Import) && is_no_handler_atom(result);
     let decoded = if no_handler {
         None
     } else {
@@ -541,8 +628,8 @@ fn resume_with_mounts<'a>(
     let initial_progress = if no_handler {
         match state.snapshot {
             SnapshotKind::OsCall(call) => {
-                let exc = call.function_call.on_no_handler();
-                call.resume(ExtFunctionResult::Error(exc), print)
+                let answer = call.function_call.no_handler_result();
+                call.resume(answer, print)
             }
             // Kind was peeked as OsCall and `take` is one-shot, so this is
             // unreachable; surface a clean error instead of panicking.
